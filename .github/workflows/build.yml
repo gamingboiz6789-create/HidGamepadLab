@@ -1,0 +1,109 @@
+name: Build debug APK
+
+# Phone-friendly: upload the whole project as ONE zip to the repository root. The zip's name must start
+# with HidGamepadLab and end with .zip, so "HidGamepadLab.zip" and a repeated download such as
+# "HidGamepadLab (1).zip" both work. (Pushing the unpacked folder works too.)
+# The workflow finds the project, builds app-debug.apk and attaches it to the run as an artifact.
+#
+# Start it from the Actions tab: "Build debug APK" > "Run workflow".
+# It also starts by itself when a .zip or the project files are pushed.
+#
+# NOT TESTED on a real runner. If a step fails, the important lines of the Gradle log are written to the
+# run summary at the top of the run page. Send me that text. If GitHub itself complains about an action
+# (the lines starting with "uses:"), change the number after the @ to the newest one.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.zip"
+      - "settings.gradle.kts"
+      - "app/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6
+
+      - name: Locate the project (zip or unpacked folder)
+        run: |
+          set -e
+          shopt -s nullglob
+          zips=(HidGamepadLab*.zip)
+          if [ ${#zips[@]} -gt 0 ]; then
+            if [ ${#zips[@]} -gt 1 ]; then
+              echo "::warning::More than one HidGamepadLab zip found (${zips[*]}). Using the first. Delete the others."
+            fi
+            echo "Using zip: ${zips[0]}"
+            mkdir -p _unzipped
+            unzip -q -o "${zips[0]}" -d _unzipped
+            SETTINGS="$(find _unzipped -name settings.gradle.kts -print -quit)"
+          else
+            SETTINGS="$(find . -name settings.gradle.kts -not -path './_unzipped/*' -print -quit)"
+          fi
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::No settings.gradle.kts found. Upload HidGamepadLab.zip to the repository root."
+            exit 1
+          fi
+          DIR="$(dirname "$SETTINGS")"
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "Project folder: $DIR"
+          ls -la "$DIR"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Make sure Android platform 34 is installed
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKM" ]; then
+            yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+            "$SDKM" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+          fi
+          ls "$ANDROID_HOME/platforms" || true
+          ls "$ANDROID_HOME/build-tools" || true
+
+      - name: Build the debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon --console=plain --stacktrace assembleDebug 2>&1 | tee "$RUNNER_TEMP/build.log"
+          else
+            curl -sSL -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-8.2.1-bin.zip
+            unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+            "$RUNNER_TEMP/gradle-8.2.1/bin/gradle" --no-daemon --console=plain --stacktrace assembleDebug 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
+          ls -la app/build/outputs/apk/debug/
+
+      - name: Put the error text at the top of the run page
+        if: failure()
+        run: |
+          {
+            echo "### Build failed - the important lines of the Gradle log"
+            echo '```'
+            if [ -f "$RUNNER_TEMP/build.log" ]; then
+              grep -n -i -E "^e: |error:|FAILURE|What went wrong|Caused by|Could not" -A3 "$RUNNER_TEMP/build.log" | head -n 80 || true
+            else
+              echo "No Gradle log: a step before the build failed. Open the failed step below."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: HidGamepadLab-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
